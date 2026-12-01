@@ -1,0 +1,18 @@
+{
+  "old_generation": 3,
+  "new_generation": 4,
+  "old_pool_id": "lab-v4",
+  "target_subnet": "10.44.0.0/24",
+  "low": {
+    "pool_id": "lab-v4-a",
+    "start": "10.44.0.10",
+    "end": "10.44.0.100"
+  },
+  "high": {
+    "pool_id": "lab-v4-b",
+    "start": "10.44.0.101",
+    "end": "10.44.0.200",
+    "relay_circuit": "rack-7"
+  },
+  "retain_unmapped": false
+}

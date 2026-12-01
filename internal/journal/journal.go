@@ -26,18 +26,45 @@ var frameMagic = [4]byte{'L', 'C', 'J', '2'}
 type EventKind string
 
 const (
-	LeaseApplied EventKind = "lease-applied"
-	PoolSnapshot EventKind = "pool-snapshot"
-	Checkpoint   EventKind = "checkpoint"
+	LeaseApplied  EventKind = "lease-applied"
+	PoolSnapshot  EventKind = "pool-snapshot"
+	Checkpoint    EventKind = "checkpoint"
+	PoolMigration EventKind = "pool-migration"
 )
 
+// MigrationBinding records the single-ownership mapping of one lease across a
+// generation boundary. The same target resource appearing twice is a publish
+// blocker.
+type MigrationBinding struct {
+	LeaseID       string `json:"lease_id"`
+	Identity      string `json:"identity"`
+	FromPool      string `json:"from_pool"`
+	ToPool        string `json:"to_pool"`
+	Resource      string `json:"resource"`
+	Action        string `json:"action"`
+	LeaseSequence uint64 `json:"lease_sequence"`
+}
+
+// MigrationRecord is the durable watermark of a published split. Its presence
+// in a journal pins the migration high-water mark: reopening with the same
+// source generation and pool id must refuse to migrate again, and the claims
+// named here are the only addresses the new boundary may own.
+type MigrationRecord struct {
+	FromGeneration uint64             `json:"from_generation"`
+	ToGeneration   uint64             `json:"to_generation"`
+	SourcePool     string             `json:"source_pool"`
+	Bindings       []MigrationBinding `json:"bindings"`
+	PublishedAt    time.Time          `json:"published_at"`
+}
+
 type Event struct {
-	Sequence uint64          `json:"sequence"`
-	Kind     EventKind       `json:"kind"`
-	At       time.Time       `json:"at"`
-	Lease    *leases.Lease   `json:"lease,omitempty"`
-	Pools    *pools.Snapshot `json:"pools,omitempty"`
-	Note     string          `json:"note,omitempty"`
+	Sequence  uint64           `json:"sequence"`
+	Kind      EventKind        `json:"kind"`
+	At        time.Time        `json:"at"`
+	Lease     *leases.Lease    `json:"lease,omitempty"`
+	Pools     *pools.Snapshot  `json:"pools,omitempty"`
+	Migration *MigrationRecord `json:"migration,omitempty"`
+	Note      string           `json:"note,omitempty"`
 }
 
 func (e Event) Validate() error {
@@ -59,11 +86,56 @@ func (e Event) Validate() error {
 		if e.Pools == nil {
 			return errors.New("journal: pool snapshot event has no snapshot")
 		}
+	case PoolMigration:
+		if e.Migration == nil {
+			return errors.New("journal: migration event has no record")
+		}
+		if err := e.Migration.Validate(); err != nil {
+			return err
+		}
 	case Checkpoint:
 	default:
 		return fmt.Errorf("journal: unknown event kind %q", e.Kind)
 	}
 	return nil
+}
+
+func (r MigrationRecord) Validate() error {
+	if r.FromGeneration == 0 || r.ToGeneration == 0 || r.ToGeneration <= r.FromGeneration {
+		return fmt.Errorf("journal: migration generations %d->%d are invalid", r.FromGeneration, r.ToGeneration)
+	}
+	if r.SourcePool == "" {
+		return errors.New("journal: migration record names no source pool")
+	}
+	if r.PublishedAt.IsZero() {
+		return errors.New("journal: migration record has no publish time")
+	}
+	owner := map[string]string{}
+	for _, b := range r.Bindings {
+		if b.LeaseID == "" || b.ToPool == "" || b.Resource == "" {
+			return errors.New("journal: migration binding is incomplete")
+		}
+		key := b.ToPool + "|" + b.Resource
+		if prior, ok := owner[key]; ok && prior != b.LeaseID {
+			return fmt.Errorf("journal: migration gives %s to both %s and %s", key, prior, b.LeaseID)
+		}
+		owner[key] = b.LeaseID
+	}
+	return nil
+}
+
+// MigrationsIn returns the durable migration watermarks already contained in a
+// scanned journal, in sequence order. A reopened migration uses this to resume
+// from the same high-water mark instead of allocating an old-pool address a
+// second time.
+func MigrationsIn(events []Event) []MigrationRecord {
+	var out []MigrationRecord
+	for _, e := range events {
+		if e.Kind == PoolMigration && e.Migration != nil {
+			out = append(out, *e.Migration)
+		}
+	}
+	return out
 }
 
 type ScanResult struct {

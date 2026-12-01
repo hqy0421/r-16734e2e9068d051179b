@@ -16,6 +16,7 @@ import (
 
 	"leasecanvas/internal/journal"
 	"leasecanvas/internal/leases"
+	"leasecanvas/internal/migration"
 	"leasecanvas/internal/pools"
 	"leasecanvas/internal/server"
 	"leasecanvas/internal/wire"
@@ -43,6 +44,12 @@ func run(args []string, out, errOut io.Writer) error {
 		return state(args[1:], out, errOut)
 	case "migrate-v1":
 		return migrateV1(args[1:], out, errOut)
+	case "split-plan":
+		return splitPlan(args[1:], out, errOut)
+	case "split-config":
+		return splitConfigCmd(args[1:], out, errOut)
+	case "split-publish":
+		return splitPublish(args[1:], out, errOut)
 	case "demo":
 		return demo(args[1:], out, errOut)
 	case "fault-demo":
@@ -55,7 +62,7 @@ func run(args []string, out, errOut io.Writer) error {
 }
 
 func usage(w io.Writer) error {
-	fmt.Fprintln(w, "leasecanvas serve|client|inspect|state|migrate-v1|demo|fault-demo")
+	fmt.Fprintln(w, "leasecanvas serve|client|inspect|state|migrate-v1|split-plan|split-config|split-publish|demo|fault-demo")
 	return nil
 }
 
@@ -259,6 +266,144 @@ func migrateV1(args []string, out, errOut io.Writer) error {
 		migrated++
 	}
 	return writeJSON(out, map[string]any{"input": *input, "output": *output, "migrated": migrated})
+}
+
+func loadSplitPlan(path string) (pools.SplitPlan, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return pools.SplitPlan{}, err
+	}
+	var plan pools.SplitPlan
+	if err := json.Unmarshal(b, &plan); err != nil {
+		return pools.SplitPlan{}, fmt.Errorf("split plan: %w", err)
+	}
+	return plan, nil
+}
+
+// occupyingSplitBindings replays a journal and returns the occupying leases of
+// the planned source pool at the latest event, the same view the executor uses.
+func occupyingSplitBindings(path, sourcePool string, now time.Time) ([]pools.SplitBinding, time.Time, error) {
+	scan, err := journal.Scan(path)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	store := leases.NewStore()
+	var latest time.Time
+	for _, e := range scan.Events {
+		if e.Kind != journal.LeaseApplied || e.Lease == nil {
+			continue
+		}
+		if err := store.Apply(*e.Lease); err != nil {
+			return nil, time.Time{}, fmt.Errorf("replay event %d: %w", e.Sequence, err)
+		}
+		if e.At.After(latest) {
+			latest = e.At
+		}
+	}
+	if latest.IsZero() {
+		latest = now
+	}
+	var bindings []pools.SplitBinding
+	for _, l := range store.Occupying(latest) {
+		if l.PoolID != sourcePool {
+			continue
+		}
+		bindings = append(bindings, pools.SplitBinding{LeaseID: l.ID, Identity: l.Identity, PoolID: l.PoolID, Resource: l.Resource})
+	}
+	return bindings, latest, nil
+}
+
+// split-plan previews a pool split without writing anything. It reports the
+// per-lease decision and the blocking count; a non-zero count means
+// split-publish must be refused.
+func splitPlan(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("split-plan", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	journalPath := fs.String("journal", "var/leases.lcj", "source journal")
+	planPath := fs.String("plan", "", "split plan JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *planPath == "" {
+		return errors.New("split-plan requires -plan")
+	}
+	plan, err := loadSplitPlan(*planPath)
+	if err != nil {
+		return err
+	}
+	bindings, at, err := occupyingSplitBindings(*journalPath, plan.OldPoolID, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	result, err := pools.PlanSplit(plan, bindings)
+	if err != nil {
+		return err
+	}
+	return writeJSON(out, map[string]any{"journal": *journalPath, "evaluated_at": at, "result": result})
+}
+
+// split-publish executes a planned split into a new journal. The destination
+// must not already exist; on success the new journal carries rewritten leases
+// and a single pool-migration watermark that pins the migration boundary.
+func splitPublish(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("split-plan", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	source := fs.String("journal", "var/leases.lcj", "source journal")
+	dest := fs.String("output", "var/split.lcj", "destination journal (must not exist)")
+	planPath := fs.String("plan", "", "split plan JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *planPath == "" {
+		return errors.New("split-publish requires -plan")
+	}
+	plan, err := loadSplitPlan(*planPath)
+	if err != nil {
+		return err
+	}
+	report, err := migration.Publish(migration.Input{SourceJournal: *source, DestJournal: *dest, Plan: plan})
+	if err != nil {
+		return err
+	}
+	return writeJSON(out, report)
+}
+
+// split-config emits the full new-generation pool configuration implied by a
+// split plan and the current occupying bindings. It fails when the plan has
+// blocking items, so the printed JSON is always publishable.
+func splitConfigCmd(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("split-config", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	configPath := fs.String("config", "config/example.json", "current server configuration")
+	journalPath := fs.String("journal", "var/leases.lcj", "source journal")
+	planPath := fs.String("plan", "", "split plan JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *planPath == "" {
+		return errors.New("split-config requires -plan")
+	}
+	cfg, err := server.LoadConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	plan, err := loadSplitPlan(*planPath)
+	if err != nil {
+		return err
+	}
+	bindings, _, err := occupyingSplitBindings(*journalPath, plan.OldPoolID, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	result, err := pools.PlanSplit(plan, bindings)
+	if err != nil {
+		return err
+	}
+	next, err := pools.SplitConfig(cfg.Pools, plan, result)
+	if err != nil {
+		return err
+	}
+	return writeJSON(out, next)
 }
 
 func demoConfig(root string) server.Config {

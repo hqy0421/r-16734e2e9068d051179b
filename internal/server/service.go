@@ -75,13 +75,14 @@ type Audit struct {
 }
 
 type Service struct {
-	mu     sync.Mutex
-	cfg    Config
-	clock  Clock
-	pools  *pools.Manager
-	leases *leases.Store
-	log    *journal.Log
-	audit  io.Writer
+	mu         sync.Mutex
+	cfg        Config
+	clock      Clock
+	pools      *pools.Manager
+	leases     *leases.Store
+	log        *journal.Log
+	audit      io.Writer
+	migrations []journal.MigrationRecord
 }
 
 func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResult, error) {
@@ -99,7 +100,7 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 	if err != nil {
 		return nil, scan, err
 	}
-	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: leases.NewStore(), log: log, audit: audit}
+	s := &Service{cfg: cfg, clock: clock, pools: pm, leases: leases.NewStore(), log: log, audit: audit, migrations: journal.MigrationsIn(scan.Events)}
 	for _, event := range scan.Events {
 		if event.Kind == journal.LeaseApplied && event.Lease != nil {
 			if err := s.leases.Apply(*event.Lease); err != nil {
@@ -114,7 +115,51 @@ func Open(cfg Config, clock Clock, audit io.Writer) (*Service, journal.ScanResul
 			return nil, scan, fmt.Errorf("server: rebuild pool claim for %s: %w", l.ID, err)
 		}
 	}
+	if err := s.verifyMigrationWatermarks(clock.Now()); err != nil {
+		log.Close()
+		return nil, scan, err
+	}
 	return s, scan, nil
+}
+
+// Migrations returns the durable split watermarks recovered from the journal.
+// The newest entry pins the current generation boundary.
+func (s *Service) Migrations() []journal.MigrationRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]journal.MigrationRecord(nil), s.migrations...)
+}
+
+// verifyMigrationWatermarks proves every binding a published split moved is
+// still occupied at exactly its target pool and address. A mismatch means the
+// journal was tampered with or the wrong configuration was opened against it;
+// in either case the service refuses to serve rather than risk re-allocating
+// an old-pool address.
+func (s *Service) verifyMigrationWatermarks(now time.Time) error {
+	for _, mark := range s.migrations {
+		seen := map[string]struct{}{}
+		for _, b := range mark.Bindings {
+			key := b.ToPool + "|" + b.Resource
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("server: migration watermark gen %d->%d assigns %s twice", mark.FromGeneration, mark.ToGeneration, key)
+			}
+			seen[key] = struct{}{}
+			l, ok := s.leases.Get(b.LeaseID)
+			if !ok {
+				continue // historical binding whose lease has since expired
+			}
+			if !l.Occupies(now) {
+				continue
+			}
+			if l.PoolID != b.ToPool || l.Resource != b.Resource {
+				return fmt.Errorf("server: lease %s drifted to %s|%s, watermark requires %s", b.LeaseID, l.PoolID, l.Resource, key)
+			}
+			if owner, ok := s.pools.Owner(b.ToPool, b.Resource); !ok || owner != b.LeaseID {
+				return fmt.Errorf("server: migrated address %s is not claimed by %s", key, b.LeaseID)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) Close() error                             { return s.log.Close() }

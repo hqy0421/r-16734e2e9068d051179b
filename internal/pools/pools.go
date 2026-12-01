@@ -35,6 +35,10 @@ type PoolConfig struct {
 	MaximumLease  int64             `json:"maximum_lease_seconds"`
 	Reservations  map[string]string `json:"reservations,omitempty"`
 	Excluded      []string          `json:"excluded,omitempty"`
+	// LegacyOnly retires a pool from allocation after a generation split.
+	// Existing leases may still renew in place until they expire, but the
+	// pool can never receive a fresh discover/request allocation.
+	LegacyOnly bool `json:"legacy_only,omitempty"`
 }
 
 type Config struct {
@@ -68,6 +72,7 @@ type Pool struct {
 	MaximumLease  int64
 	Reservations  map[string]string
 	Excluded      map[string]struct{}
+	LegacyOnly    bool
 }
 
 func compilePool(c PoolConfig) (*Pool, error) {
@@ -79,7 +84,7 @@ func compilePool(c PoolConfig) (*Pool, error) {
 		return nil, fmt.Errorf("pools: pool %s subnet: %w", c.ID, err)
 	}
 	subnet = subnet.Masked()
-	p := &Pool{ID: c.ID, Family: c.Family, Subnet: subnet, DelegatedBits: c.DelegatedBits, RelayCircuit: strings.TrimSpace(c.RelayCircuit), RelayRemote: strings.TrimSpace(c.RelayRemote), DefaultLease: c.DefaultLease, MinimumLease: c.MinimumLease, MaximumLease: c.MaximumLease, Reservations: map[string]string{}, Excluded: map[string]struct{}{}}
+	p := &Pool{ID: c.ID, Family: c.Family, Subnet: subnet, DelegatedBits: c.DelegatedBits, RelayCircuit: strings.TrimSpace(c.RelayCircuit), RelayRemote: strings.TrimSpace(c.RelayRemote), DefaultLease: c.DefaultLease, MinimumLease: c.MinimumLease, MaximumLease: c.MaximumLease, Reservations: map[string]string{}, Excluded: map[string]struct{}{}, LegacyOnly: c.LegacyOnly}
 	if p.DefaultLease <= 0 {
 		p.DefaultLease = 3600
 	}
@@ -254,7 +259,7 @@ func (m *Manager) SelectByLink(link netip.Addr, circuit, remote string, family F
 	defer m.mu.RUnlock()
 	var candidates []*Pool
 	for _, p := range m.ordered {
-		if p.Family != family || !p.Subnet.Contains(link) {
+		if p.Family != family || !p.Subnet.Contains(link) || p.LegacyOnly {
 			continue
 		}
 		if p.RelayCircuit != "" && p.RelayCircuit != circuit {
@@ -286,7 +291,7 @@ func (m *Manager) Default(family Family) (*Pool, error) {
 	defer m.mu.RUnlock()
 	var found *Pool
 	for _, p := range m.ordered {
-		if p.Family != family || p.RelayCircuit != "" || p.RelayRemote != "" {
+		if p.Family != family || p.RelayCircuit != "" || p.RelayRemote != "" || p.LegacyOnly {
 			continue
 		}
 		if found != nil {
@@ -298,6 +303,16 @@ func (m *Manager) Default(family Family) (*Pool, error) {
 		return nil, fmt.Errorf("pools: no default pool for %s", family)
 	}
 	return found, nil
+}
+
+// Allocatable reports whether the pool may receive fresh allocations in the
+// current generation. Legacy-only pools exist solely to honor grandfathered
+// leases until they expire.
+func (m *Manager) Allocatable(poolID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	p, ok := m.pools[poolID]
+	return ok && !p.LegacyOnly
 }
 
 func (m *Manager) isReservedForOther(p *Pool, identity, resource string) bool {
@@ -316,6 +331,9 @@ func (m *Manager) Candidate(poolID, identity, requested string) (string, error) 
 	p, ok := m.pools[poolID]
 	if !ok {
 		return "", fmt.Errorf("pools: unknown pool %s", poolID)
+	}
+	if p.LegacyOnly {
+		return "", fmt.Errorf("pools: pool %s is legacy-only and cannot accept new allocations", poolID)
 	}
 	identity = strings.ToLower(strings.TrimSpace(identity))
 	if reserved, ok := p.Reservations[identity]; ok {
